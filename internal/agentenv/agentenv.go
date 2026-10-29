@@ -122,6 +122,8 @@ var Vars = []string{
 	"T3CODE_HOME",
 	// AtomCode's config folder
 	"ATOMCODE_HOME",
+	// Cteno's app-data folder, where its profiles.json is
+	"CTENO_APP_DATA_DIR",
 	// Snow CLI's config folder, ~/.snow without it
 	"SNOW_CONFIG_DIR",
 	// QwenPaw's working folder (~/.qwenpaw, or a legacy ~/.copaw, without

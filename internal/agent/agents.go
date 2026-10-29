@@ -336,6 +336,7 @@ func onMachine(home, cfg string) []*Agent {
 		aionui(),
 		cherryStudio(home),
 		lody(home),
+		cteno(home),
 	}, append(ompProfiles(home), qwenpawAgents(home)...)...)
 }
 
