@@ -5387,7 +5387,11 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	retell := false      // the run is told to make its calls once this turn's result is in
 	answerAsked := false // the interactive mode's turn was asked for its answer tool's call
 	retold := false      // this reply was told so
-	var pmu sync.Mutex   // held for each line, and by quiet's settle
+	var bareCalled []string
+	var bareHeld strings.Builder
+	bareRetell := false // the run is told the bridged tool names once this turn's result is in
+	bareRetold := false // this reply was told the bridged tool names once
+	var pmu sync.Mutex  // held for each line, and by quiet's settle
 	var quiet *time.Timer
 	text := func(s string) {
 		if s != "" && !r.schema {
@@ -5395,7 +5399,20 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			r.emit(Event{Kind: KText, Text: s})
 		}
 	}
-	said := func(s string) { text(calls.push(s)) }
+	flushBareHeld := func() {
+		if bareHeld.Len() > 0 {
+			s := bareHeld.String()
+			bareHeld.Reset()
+			text(s)
+		}
+	}
+	said := func(s string) {
+		if len(bareCalled) > 0 && !bareRetold && !theirs && r.stdin != nil {
+			bareHeld.WriteString(s)
+			return
+		}
+		text(calls.push(s))
+	}
 	// what each message's end does, once its stop is known
 	end := func(why string) {
 		// A message that stops to call tools but shows the client none of
@@ -5410,7 +5427,18 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		} else if why == "refusal" && !theirs {
 			// the attempt Claude Code retracts: its held words go with it
 			inside, refused, calls = true, true, textCalls{}
+			bareHeld.Reset()
 		} else if why != "" {
+			if len(bareCalled) > 0 && !theirs && why == "end_turn" && !bareRetold && r.stdin != nil {
+				bareHeld.Reset()
+				bareRetell, bareRetold, inside = true, true, true
+				log.Printf("claude: a reply called declared tool(s) without %s (%s) and ended without calling them; its run is told the bridged names", bridgeMCPPrefix, strings.Join(bareCalled, ", "))
+				return
+			}
+			flushBareHeld()
+			if theirs {
+				bareCalled = nil
+			}
 			held, seen := calls.end()
 			switch {
 			case seen && !theirs && why == "end_turn" && !retold && r.stdin != nil:
@@ -5459,6 +5487,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			r.answerName != "" && name == r.answerName ||
 			r.advice != nil && name == advisorTool
 		refused := r.allowed != nil && !r.allowed[name]
+		bare := !ok && !search && !refused && called != "ToolSearch" && r.tools != nil && r.tools[name]
 		// a tool the client announced but hasn't loaded yet (Claude
 		// Code's deferred tools, told by name in the conversation and
 		// not in tools until a ToolSearch) is called by the client's
@@ -5478,9 +5507,15 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		// its WebSearch, and a call of a tool the turn may not call
 		// (mcpCall): the client is never shown it
 		if !ok || search || refused {
+			if bare {
+				bareCalled = appendUniqueName(bareCalled, name)
+				log.Printf("claude: model called declared tool %q without %s prefix (expected %s)", name, bridgeMCPPrefix, bridgeName(name))
+			}
 			own[index] = true
 			return "", false
 		}
+		flushBareHeld()
+		bareCalled = nil
 		theirs, shown = true, true
 		r.mu.Lock()
 		r.asked = append(r.asked, name)
@@ -5493,6 +5528,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	begin := func(id, model string, u cliUsage) {
 		own, theirs, stopped, shown = map[int]bool{}, false, false, false
 		if inside || cut {
+			bareHeld.Reset()
 			inside, cut, refused, syntheticRefusal, refusedDetails = false, false, false, false, nil
 			before, this = before.plus(this, false), Usage{}
 			// Claude Code's fallback model answering: a reply told
@@ -5517,6 +5553,8 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			lateSpent, lateFrom = lateFrom, ""
 		}
 		calls, retold = textCalls{}, false
+		bareCalled, bareRetell, bareRetold = nil, false, false
+		bareHeld.Reset()
 		r.mu.Lock()
 		r.asked = nil
 		r.mu.Unlock()
@@ -5833,6 +5871,24 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			}
 			return
 		}
+		if envelope.Type == "result" && (bareRetell || (!r.schema && inside && !refused && len(bareCalled) > 0 && !bareRetold && r.stdin != nil)) && !envelope.IsError {
+			// the turn whose reply called declared tool(s) by bare name is
+			// over: the run is told the bridged mcp__tools__ names once, and
+			// the reply goes on in its answer
+			bareRetell, bareRetold = false, true
+			names := append([]string(nil), bareCalled...)
+			bareCalled = nil
+			bareHeld.Reset()
+			calls = textCalls{}
+			ask, _ := json.Marshal(map[string]any{"type": "user", "uuid": newUUID(), "message": map[string]any{"role": "user",
+				"content": []map[string]any{{"type": "text", "text": bareCallsAsk(names)}}}})
+			if err := r.tell(ask); err != nil {
+				inside = false
+				r.emit(Event{Kind: KError, Text: "Claude Code could not be told the bridged tool names: " + err.Error(), Status: http.StatusBadGateway, RequestID: reqID})
+				r.endSegment()
+			}
+			return
+		}
 		if envelope.Type == "result" && r.schema && r.tui && inside && !envelope.IsError && !refused && !cut {
 			// the interactive mode's answer is its answer tool's call
 			// (claude_tui_schema.go); a turn that ended without one is
@@ -5849,7 +5905,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			}
 		}
 		if envelope.Type == "result" {
-			retell, answerAsked = false, false
+			retell, bareRetell, answerAsked = false, false, false
 			defer func() { refusedTill = time.Time{} }() // the next turn's is its own
 			silent, said := !begun, aside
 			begun, aside = false, ""
@@ -5921,6 +5977,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 				r.emit(Event{Kind: KError, Text: "Claude Code ended the turn with no answer fitting the schema", RequestID: reqID})
 				r.endSegment()
 			case goingOn:
+				flushBareHeld()
 				held, _ := calls.end()
 				text(held)
 				r.emit(Event{Kind: KStop, Stop: stopFromAnthropic("end_turn")})
